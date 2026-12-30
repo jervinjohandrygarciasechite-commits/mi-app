@@ -13,7 +13,25 @@ jobs:
         with:
           channel: stable
       - run: flutter create app
-      - run: cp "$(ls -S *.dart | head -n 1)" app/lib/main.dart
+      - run: cp "$(grep -l 'class SearchPage' *.dart | head -n 1)" app/lib/main.dart
+      - run: cp "$(grep -l 'class AudiusService' *.dart | head -n 1)" app/lib/audius_service.dart
+      - run: flutter pub add just_audio:^0.10.6 just_audio_background:^0.0.1-beta.17 http
+        working-directory: app
+      - run: |
+          python3 - <<'EOF'
+          p = 'app/android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          perms = ''.join(f'<uses-permission android:name="android.permission.{n}"/>\n' for n in ['INTERNET','WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PLAYBACK'])
+          s = s.replace('<application', perms + '<application', 1)
+          s = s.replace('android:name=".MainActivity"', 'android:name="com.ryanheise.audioservice.AudioServiceActivity"')
+          extra = '''<service android:name="com.ryanheise.audioservice.AudioService" android:foregroundServiceType="mediaPlayback" android:exported="true">
+          <intent-filter><action android:name="android.media.browse.MediaBrowserService"/></intent-filter></service>
+          <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver" android:exported="true">
+          <intent-filter><action android:name="android.intent.action.MEDIA_BUTTON"/></intent-filter></receiver>
+          '''
+          s = s.replace('</application>', extra + '</application>')
+          open(p, 'w').write(s)
+          EOF
       - run: rm -f app/test/widget_test.dart
       - run: flutter build apk --release
         working-directory: app
