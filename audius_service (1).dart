@@ -1,0 +1,150 @@
+// Búsqueda y reproducción en segundo plano con el catálogo de Audius.
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:http/http.dart' as http;
+import 'package:just_audio/just_audio.dart';
+import 'package:just_audio_background/just_audio_background.dart';
+
+class SongModel {
+  const SongModel({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.thumbnailUrl,
+    required this.duration,
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final String thumbnailUrl; // Vacío si la canción no tiene portada
+  final Duration duration;
+}
+
+class AudiusService {
+  AudiusService._();
+  static final AudiusService instance = AudiusService._();
+
+  static const _gateway = 'https://api.audius.co'; // Base oficial
+  static const _appName = 'MiAppMusica';
+  static const _apiKey = ''; // Opcional: clave gratuita de Audius
+  static const _maxDuration = Duration(minutes: 10);
+
+  /// Llamar una vez en main(), antes de runApp().
+  static Future<void> init() => JustAudioBackground.init(
+        androidNotificationChannelId: 'com.example.app.audio',
+        androidNotificationChannelName: 'Reproducción de música',
+        androidNotificationOngoing: true,
+      );
+
+  static final _notOriginal = RegExp(
+    r'\b(remix|rmx|mix|edit|bootleg|mashup|cover|karaoke|flip|sped up|slowed|nightcore)\b',
+    caseSensitive: false,
+  );
+
+  String? _host;
+
+  /// Pide la lista de nodos y elige uno al azar. Si no llega una lista,
+  /// usa la base oficial de la API.
+  Future<String> _resolveHost() async {
+    if (_host != null) return _host!;
+    try {
+      final response = await http
+          .get(Uri.parse(_gateway))
+          .timeout(const Duration(seconds: 8));
+      final hosts = (jsonDecode(response.body)['data'] as List)
+          .whereType<String>()
+          .where((h) => h.startsWith('https://'))
+          .toList();
+      return _host = hosts[Random().nextInt(hosts.length)];
+    } catch (_) {
+      return _host = _gateway;
+    }
+  }
+
+  Uri _url(String host, String path, [Map<String, String> query = const {}]) =>
+      Uri.parse('$host$path')
+          .replace(queryParameters: {...query, 'app_name': _appName});
+
+  final AudioPlayer player = AudioPlayer();
+  final Map<String, SongModel> _known = {};
+
+  Stream<Duration> get positionStream => player.positionStream;
+  Stream<Duration> get bufferedPositionStream => player.bufferedPositionStream;
+  Stream<Duration?> get durationStream => player.durationStream;
+  Stream<bool> get playingStream => player.playingStream;
+  Stream<PlayerState> get playerStateStream => player.playerStateStream;
+
+  /// Lanza una excepción si falla la red: captúrala en tu widget.
+  Future<List<SongModel>> searchSongs(String query) async {
+    final text = query.trim();
+    if (text.isEmpty) return [];
+
+    final uri = _url(await _resolveHost(), '/v1/tracks/search', {
+      'query': text,
+    });
+    final response = await http.get(
+      uri,
+      headers: {if (_apiKey.isNotEmpty) 'x-api-key': _apiKey},
+    ).timeout(const Duration(seconds: 15));
+
+    if (response.statusCode != 200) {
+      _host = null; // En el próximo intento se elige otro host
+      throw Exception('Error de búsqueda (${response.statusCode})');
+    }
+
+    final body = jsonDecode(utf8.decode(response.bodyBytes)) as Map;
+    final songs = <SongModel>[];
+    for (final item in (body['data'] as List? ?? const [])) {
+      if (item['is_streamable'] == false) continue;
+      // Remix marcado por el autor o indicado en el título.
+      final parents = item['remix_of']?['tracks'] as List?;
+      if (parents != null && parents.isNotEmpty) continue;
+      if (_notOriginal.hasMatch('${item['title']}')) continue;
+      // Solo cuentas verificadas por Audius.
+      if (item['user']?['is_verified'] != true) continue;
+      final duration = Duration(seconds: (item['duration'] as num? ?? 0).round());
+      if (duration == Duration.zero || duration > _maxDuration) continue;
+
+      final song = SongModel(
+        id: '${item['id']}',
+        title: '${item['title'] ?? 'Sin título'}',
+        artist: '${item['user']?['name'] ?? 'Artista desconocido'}',
+        thumbnailUrl: '${item['artwork']?['480x480'] ?? ''}',
+        duration: duration,
+      );
+      _known[song.id] = song;
+      songs.add(song);
+    }
+    return songs;
+  }
+
+  /// Recibe el id de un SongModel devuelto por searchSongs.
+  Future<void> playSong(String songId) async {
+    final song = _known[songId];
+    final uri = _url(await _resolveHost(), '/v1/tracks/$songId/stream');
+
+    await player.setAudioSource(
+      AudioSource.uri(
+        uri,
+        tag: MediaItem(
+          id: songId,
+          title: song?.title ?? 'Canción',
+          artist: song?.artist,
+          duration: song?.duration,
+          artUri: (song?.thumbnailUrl.isNotEmpty ?? false)
+              ? Uri.parse(song!.thumbnailUrl)
+              : null,
+        ),
+      ),
+    );
+    // play() termina al acabar la canción, por eso no se espera.
+    player.play();
+  }
+
+  Future<void> pause() => player.pause();
+  Future<void> resume() => player.play();
+  Future<void> seek(Duration position) => player.seek(position);
+  Future<void> dispose() => player.dispose();
+}
