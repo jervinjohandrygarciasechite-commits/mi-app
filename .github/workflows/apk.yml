@@ -1,0 +1,23 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter create app
+      - run: cp "$(ls -S *.dart | head -n 1)" app/lib/main.dart
+      - run: rm -f app/test/widget_test.dart
+      - run: flutter build apk --release
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mi-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
