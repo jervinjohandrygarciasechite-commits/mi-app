@@ -613,20 +613,31 @@ class _NowPlayingState extends State<NowPlaying> {
     _status = 'Buscando letra…';
     _shown = -1;
     String clean(String t) => t
+        .split(' - ')
+        .last
+        .replaceAll(RegExp(r'\s(ft|feat)\.?\s.*$', caseSensitive: false), '')
         .replaceAll(RegExp(r'^\d+\s*[-.]\s*'), '')
         .replaceAll(RegExp(r'[\(\[].*?[\)\]]'), '')
         .trim()
         .toLowerCase();
     var lines = <(Duration?, String)>[];
     try {
-      final response = await http.get(Uri.https('lrclib.net', '/api/search', {
-        'track_name': clean(song.title),
-        'artist_name': song.artist,
-      })).timeout(const Duration(seconds: 15));
-      // Solo se acepta si la duración coincide, para no mostrar otra letra.
-      for (final item in jsonDecode(utf8.decode(response.bodyBytes)) as List) {
+      Future<List> ask(Map<String, String> query) async {
+        final response = await http
+            .get(Uri.https('lrclib.net', '/api/search', query))
+            .timeout(const Duration(seconds: 15));
+        return jsonDecode(utf8.decode(response.bodyBytes)) as List;
+      }
+
+      var results = await ask(
+          {'track_name': clean(song.title), 'artist_name': song.artist});
+      if (results.isEmpty) {
+        results = await ask({'q': '${song.artist} ${clean(song.title)}'});
+      }
+      // Solo se acepta si la duración se parece, para no mostrar otra letra.
+      for (final item in results) {
         final seconds = (item['duration'] as num? ?? 0).toDouble();
-        if ((seconds - song.duration.inSeconds).abs() > 4) continue;
+        if ((seconds - song.duration.inSeconds).abs() > 8) continue;
         final synced = item['syncedLyrics'] as String?;
         final plain = item['plainLyrics'] as String?;
         if (synced != null) {
@@ -860,7 +871,76 @@ const _settings = <String, List<List<(IconData, String, String, Object)>>>{
       (Icons.lyrics_outlined, 'Mostrar letras', 'Si la canción tiene', true),
       (Icons.dashboard_outlined, 'Tema Bento', 'Cristal y degradado', false),
     ],
+    [
+      (Icons.computer, 'Conectar con el PC', '', ''),
+      (Icons.source_outlined, 'Fuentes', '', ''),
+      (Icons.download_outlined, 'Descargas', '', ''),
+      (Icons.lock_outline, 'Pantalla de bloqueo', '', ''),
+      (Icons.play_circle_outline, 'Reproducción', '', ''),
+      (Icons.brush_outlined, 'Apariencia', '', ''),
+      (Icons.storage, 'Almacenamiento', '', ''),
+      (Icons.shield_outlined, 'Privacidad', '', ''),
+    ],
     [(Icons.delete_outline, 'Borrar historial', 'Recientes y sesión', '')],
+  ],
+  'Conectar con el PC': [
+    [
+      (Icons.wifi, 'Visible para tu PC', 'Próximamente', false),
+      (Icons.smartphone, 'Nombre del equipo', 'Próximamente', ''),
+    ],
+  ],
+  'Fuentes': [
+    [
+      (Icons.graphic_eq, 'Audius', 'Próximamente', ''),
+      (Icons.add, 'Añadir un complemento', 'Próximamente', ''),
+    ],
+  ],
+  'Descargas': [
+    [
+      (Icons.download_outlined, 'Calidad de descarga', 'Próximamente', ''),
+      (Icons.wifi, 'Descargar solo con Wi-Fi', 'Próximamente', true),
+      (Icons.ios_share, 'Exportar descargas', 'Próximamente', false),
+      (Icons.sync, 'Mantener playlists actualizadas', 'Próximamente', false),
+      (Icons.favorite_border, 'Descargar lo que te gusta', 'Próximamente', false),
+    ],
+  ],
+  'Pantalla de bloqueo': [
+    [
+      (Icons.lock_outline, 'Reproductor en pantalla de bloqueo', 'Próximamente', true),
+      (Icons.pause_circle_outline, 'Mostrar en pausa', 'Próximamente', false),
+      (Icons.animation, 'Portada animada', 'Próximamente', false),
+      (Icons.aspect_ratio, 'Portada alta', 'Próximamente', false),
+      (Icons.light_mode_outlined, 'Mantener pantalla encendida', 'Próximamente', false),
+    ],
+  ],
+  'Reproducción': [
+    [
+      (Icons.compare_arrows, 'Fundido entre canciones', 'Próximamente', false),
+      (Icons.all_inclusive, 'Sin pausas', 'Próximamente', false),
+      (Icons.equalizer, 'Normalizar volumen', 'Próximamente', false),
+      (Icons.fast_forward, 'Omitir silencios', 'Próximamente', false),
+      (Icons.headphones, 'Pausar al desconectar audífonos', 'Próximamente', true),
+    ],
+  ],
+  'Apariencia': [
+    [
+      (Icons.palette_outlined, 'Colores según la portada', 'Próximamente', false),
+      (Icons.contrast, 'Negro puro', 'Próximamente', false),
+      (Icons.blur_off, 'Reducir transparencia', 'Próximamente', false),
+      (Icons.motion_photos_off_outlined, 'Reducir animaciones', 'Próximamente', false),
+    ],
+  ],
+  'Almacenamiento': [
+    [
+      (Icons.folder_outlined, 'Guardar en caché', 'Próximamente', false),
+      (Icons.sd_storage_outlined, 'Limpiar caché automáticamente', 'Próximamente', false),
+    ],
+  ],
+  'Privacidad': [
+    [
+      (Icons.history_toggle_off, 'Pausar historial de escucha', 'No guarda recientes', false),
+      (Icons.manage_search, 'Pausar historial de búsqueda', 'Próximamente', false),
+    ],
   ],
 };
 
@@ -932,9 +1012,14 @@ class _SettingsPageState extends State<SettingsPage> {
         const Icon(Icons.chevron_right, color: Colors.white38),
       ]),
       onTap: () {
-        Library.clearHistory();
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('Historial borrado')));
+        if (_settings.containsKey(title)) {
+          widget.onOpen(title);
+          return;
+        }
+        final clear = title == 'Borrar historial';
+        if (clear) Library.clearHistory();
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(clear ? 'Historial borrado' : 'Próximamente')));
       },
     );
   }
@@ -1058,6 +1143,7 @@ class _SearchPageState extends State<SearchPage> {
   List<AlbumModel> _albums = [];
   List<(String, String, String)> _artists = [];
   Timer? _typing;
+  (String, String, String)? _profile;
   int _request = 0; // Descarta respuestas atrasadas
 
   @override
@@ -1081,8 +1167,13 @@ class _SearchPageState extends State<SearchPage> {
       final audio = AudiusService.instance;
       final own = await audio.artistSongs(id);
       final albums = await audio.searchAlbums(name);
+      final photo = [..._artists, if (_profile != null) _profile!]
+          .where((a) => a.$1 == id)
+          .firstOrNull
+          ?.$3;
       if (!mounted || request != _request) return;
       setState(() {
+        _profile = (id, name, photo ?? '');
         _artists = [];
         _albums = albums.where((a) => a.artist == name).toList();
         _songs = [
@@ -1103,12 +1194,23 @@ class _SearchPageState extends State<SearchPage> {
       final artists = await AudiusService.instance.searchArtists(text);
       final songs = await AudiusService.instance.searchSongs(text);
       final albums = await AudiusService.instance.searchAlbums(text);
+      // Si lo escrito es un artista, primero va su perfil y su música
+      final query = text.trim().toLowerCase();
+      final match = artists
+              .where((a) => a.$2.toLowerCase() == query)
+              .firstOrNull ??
+          artists.where((a) => a.$2.toLowerCase().startsWith(query)).firstOrNull;
+      final own = match == null
+          ? <SongModel>[]
+          : await AudiusService.instance.artistSongs(match.$1);
+      final ids = {for (final s in own) s.id};
       if (!mounted || request != _request) return;
       setState(() {
-        _artists = artists;
-        _songs = songs;
+        _profile = match;
+        _artists = artists.where((a) => a.$1 != match?.$1).toList();
+        _songs = [...own, ...songs.where((s) => !ids.contains(s.id))];
         _albums = albums;
-        _message = songs.isEmpty && albums.isEmpty && artists.isEmpty
+        _message = _songs.isEmpty && albums.isEmpty && artists.isEmpty
             ? 'Sin resultados'
             : '';
       });
@@ -1149,6 +1251,36 @@ class _SearchPageState extends State<SearchPage> {
         ),
         if (_message.isNotEmpty)
           Padding(padding: const EdgeInsets.all(24), child: Text(_message)),
+        if (_profile case (final id, final name, final photo)) ...[
+          const SizedBox(height: 16),
+          InkWell(
+            onTap: () => _openArtist(id, name),
+            child: Column(children: [
+              CircleAvatar(
+                radius: 64,
+                backgroundImage: photo.isEmpty ? null : NetworkImage(photo),
+                child: photo.isEmpty ? const Icon(Icons.person, size: 56) : null,
+              ),
+              const SizedBox(height: 10),
+              Text(name,
+                  style: const TextStyle(
+                      fontSize: 24, fontWeight: FontWeight.w800)),
+              const Text('Artista'),
+            ]),
+          ),
+          const SizedBox(height: 12),
+        ],
+        for (var i = 0; i < _songs.length; i++)
+          songTile(_songs, i, widget.onPlay),
+        for (final album in _albums)
+          ListTile(
+            leading: album.art.isEmpty
+                ? const Icon(Icons.album)
+                : Image.network(album.art, width: 56, height: 56),
+            title: Text(album.title),
+            subtitle: Text('Álbum · ${album.artist}'),
+            onTap: () => _openAlbum(album),
+          ),
         for (final (id, name, photo) in _artists)
           ListTile(
             leading: CircleAvatar(
@@ -1160,17 +1292,6 @@ class _SearchPageState extends State<SearchPage> {
             subtitle: const Text('Artista'),
             onTap: () => _openArtist(id, name),
           ),
-        for (final album in _albums)
-          ListTile(
-            leading: album.art.isEmpty
-                ? const Icon(Icons.album)
-                : Image.network(album.art, width: 56, height: 56),
-            title: Text(album.title),
-            subtitle: Text('Álbum · ${album.artist}'),
-            onTap: () => _openAlbum(album),
-          ),
-        for (var i = 0; i < _songs.length; i++)
-          songTile(_songs, i, widget.onPlay),
       ],
     );
   }
@@ -1257,6 +1378,7 @@ class Library {
   }
 
   static void addRecent(SongModel s) {
+    if (flag('Pausar historial de escucha', false)) return;
     recent.removeWhere((r) => r.id == s.id);
     recent.insert(0, s);
     if (recent.length > 30) recent.removeLast();
