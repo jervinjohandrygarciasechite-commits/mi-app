@@ -53,7 +53,7 @@ class AudiusService {
   /// Pide la lista de nodos y elige uno al azar. Si no llega una lista,
   /// usa la base oficial de la API.
   Future<String> _resolveHost() async {
-    if (_host != null) return _host!;
+    return _gateway;
     try {
       final response = await http
           .get(Uri.parse(_gateway))
@@ -128,8 +128,6 @@ class AudiusService {
       final parents = item['remix_of']?['tracks'] as List?;
       if (parents != null && parents.isNotEmpty) continue;
       if (_notOriginal.hasMatch('${item['title']}')) continue;
-      // Solo cuentas verificadas por Audius.
-      if (item['user']?['is_verified'] != true) continue;
       final duration = Duration(seconds: (item['duration'] as num? ?? 0).round());
       if (duration == Duration.zero || duration > _maxDuration) continue;
 
