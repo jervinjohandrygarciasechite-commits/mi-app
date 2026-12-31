@@ -23,8 +23,8 @@ class SongModel {
 }
 
 class AlbumModel {
-  const AlbumModel(this.id, this.title, this.artist);
-  final String id, title, artist;
+  const AlbumModel(this.id, this.title, this.artist, this.art);
+  final String id, title, artist, art;
 }
 
 class AudiusService {
@@ -49,6 +49,7 @@ class AudiusService {
   );
 
   String? _host;
+  static bool verifiedOnly = false;
 
   /// Pide la lista de nodos y elige uno al azar. Si no llega una lista,
   /// usa la base oficial de la API.
@@ -99,7 +100,16 @@ class AudiusService {
   Future<List<SongModel>> searchSongs(String query) async {
     final text = query.trim();
     if (text.isEmpty) return [];
-    return _parse(await _get('/v1/tracks/search', {'query': text}));
+    final songs = _parse(await _get('/v1/tracks/search', {'query': text, 'limit': '100'}));
+    // Primero las subidas por el propio cantante y las cuentas verificadas.
+    final wanted = text.toLowerCase();
+    int score(SongModel s) =>
+        (s.artist.toLowerCase().contains(wanted) ? 2 : 0) +
+        (_verified.contains(s.id) ? 1 : 0);
+    return [
+      for (var points = 3; points >= 0; points--)
+        ...songs.where((s) => score(s) == points),
+    ];
   }
 
   Future<List<AlbumModel>> searchAlbums(String query) async {
@@ -113,6 +123,7 @@ class AudiusService {
             '${item['id']}',
             '${item['playlist_name'] ?? 'Álbum'}',
             '${item['user']?['name'] ?? ''}',
+            '${item['artwork']?['150x150'] ?? ''}',
           ),
     ];
   }
@@ -121,7 +132,7 @@ class AudiusService {
       _parse(await _get('/v1/playlists/$albumId/tracks'));
 
   Future<List<SongModel>> trending([String? genre]) async => _parse(await _get(
-      '/v1/tracks/trending', {if (genre != null) 'genre': genre}));
+      '/v1/tracks/trending', {'limit': '100', if (genre != null) 'genre': genre}));
 
   /// Para canciones guardadas: así la notificación muestra sus datos.
   void remember(List<SongModel> songs) {
@@ -131,17 +142,21 @@ class AudiusService {
   }
 
   /// Cada artista es (id, nombre).
-  Future<List<(String, String)>> searchArtists(String query) async => [
+  Future<List<(String, String, String)>> searchArtists(String query) async => [
         for (final u in (await _get('/v1/users/search', {'query': query.trim()}))
             .take(5))
-          ('${u['id']}', '${u['name']}'),
+          ('${u['id']}', '${u['name']}', '${u['profile_picture']?['150x150'] ?? ''}'),
       ];
 
   Future<List<SongModel>> artistSongs(String userId) async =>
       _parse(await _get('/v1/users/$userId/tracks', {'limit': '100'}));
 
+  final Set<String> _verified = {};
+
   List<SongModel> _parse(List items) {
     final songs = <SongModel>[];
+    final others = <SongModel>[];
+    final seen = <String>{}; // Evita canciones repetidas
     for (final item in items) {
       if (item['is_streamable'] == false) continue;
       // Remix marcado por el autor o indicado en el título.
@@ -159,9 +174,12 @@ class AudiusService {
         duration: duration,
       );
       _known[song.id] = song;
-      songs.add(song);
+      if (item['user']?['is_verified'] == true) _verified.add(song.id);
+      if (!seen.add('${song.title}|${song.artist}'.toLowerCase().trim())) continue;
+      (item['user']?['is_verified'] == true ? songs : others).add(song);
     }
-    return songs;
+    // Primero las de artistas verificados
+    return [...songs, if (!verifiedOnly) ...others];
   }
 
   /// Recibe el id de un SongModel devuelto por searchSongs.
