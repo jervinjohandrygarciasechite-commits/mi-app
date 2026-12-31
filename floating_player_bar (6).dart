@@ -1593,3 +1593,4 @@ class _BentoHomeState extends State<BentoHome> {
           ]);
         },
       );
+}
