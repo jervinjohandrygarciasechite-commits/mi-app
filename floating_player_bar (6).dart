@@ -4,6 +4,10 @@ import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'audius_service.dart';
+import 'dart:convert';
+import 'dart:math';
+import 'package:just_audio/just_audio.dart' show LoopMode, ProcessingState;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 
@@ -395,6 +399,7 @@ class _LiquidTabsState extends State<_LiquidTabs> {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AudiusService.init();
+  await Library.load();
   runApp(
       MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -417,21 +422,43 @@ class _DemoScreenState extends State<DemoScreen> {
   bool _collapsed = false;
   final List<String> _pages = []; // Ajustes abiertos
   late final StreamSubscription<bool> _sub;
+  StreamSubscription<dynamic>? _end;
 
   @override
   void initState() {
     super.initState();
     _sub = AudiusService.instance.playingStream
         .listen((v) => setState(() => _playing = v));
+    _end = AudiusService.instance.playerStateStream
+        .map((s) => s.processingState)
+        .distinct()
+        .listen((state) {
+      if (state == ProcessingState.completed) _skip(1);
+    });
+    _track.addListener(_refresh);
   }
 
   @override
   void dispose() {
     _sub.cancel();
+    _end?.cancel();
+    _track.removeListener(_refresh);
     super.dispose();
   }
 
+  void _refresh() => setState(() {});
+
+  Widget _body() => switch (_tab) {
+        1 => GenrePage(title: 'Explorar', onPlay: _play),
+        2 => GenrePage(title: 'Radio', onPlay: _play, radio: true),
+        3 => LibraryPage(onPlay: _play),
+        4 => SearchPage(onPlay: _play),
+        _ => SongsPage(title: 'Inicio', onPlay: _play),
+      };
+
   void _play(List<SongModel> songs, int index) {
+    _queue = List.of(songs);
+    AudiusService.instance.remember(songs);
     _ids = [for (final s in songs) s.id];
     _tracks = [for (final s in songs) (s.title, s.artist)];
     setState(() => _track.value = index);
@@ -469,19 +496,7 @@ class _DemoScreenState extends State<DemoScreen> {
                 onOpen: _openPage,
                 onBack: () => setState(() => _pages.removeLast()),
               )
-            : _tab == 4
-                ? SearchPage(onPlay: _play)
-                : ListView.builder(
-        itemCount: 20,
-        itemBuilder: (_, i) => Container(
-          height: 90,
-          margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-          decoration: BoxDecoration(
-            color: Colors.primaries[i % Colors.primaries.length],
-            borderRadius: BorderRadius.circular(14),
-          ),
-        ),
-      ),
+            : _body(),
       ),
       bottomNavigationBar: SafeArea(
         minimum: const EdgeInsets.only(bottom: 12),
@@ -505,6 +520,9 @@ class _DemoScreenState extends State<DemoScreen> {
               _pages.clear();
               _collapsed = false;
             }),
+            cover: _queue.isEmpty || _queue[track].thumbnailUrl.isEmpty
+                ? null
+                : NetworkImage(_queue[track].thumbnailUrl),
             title: _tracks[track].$1,
             artist: _tracks[track].$2,
             isPlaying: _playing,
@@ -633,7 +651,11 @@ class _NowPlayingState extends State<NowPlaying> {
                           ),
                       ],
                     )
-                  : const Center(
+                  : _queue.isNotEmpty &&
+                          _queue[_track.value].thumbnailUrl.isNotEmpty
+                      ? Center(
+                          child: Image.network(_queue[_track.value].thumbnailUrl))
+                      : const Center(
                       child: AspectRatio(
                         aspectRatio: 3 / 4, // Portada alta
                         child: ColoredBox(
@@ -650,7 +672,15 @@ class _NowPlayingState extends State<NowPlaying> {
             title: Text(_tracks[_track.value].$1,
                 style: const TextStyle(fontWeight: FontWeight.w700)),
             subtitle: Text(_tracks[_track.value].$2),
-            trailing: const Icon(Icons.more_horiz),
+            trailing: _queue.isEmpty
+                ? null
+                : _icon(
+                    Library.isFav(_queue[_track.value])
+                        ? Icons.favorite
+                        : Icons.favorite_border,
+                    26,
+                    () => setState(
+                        () => Library.toggle(_queue[_track.value]))),
           ),
           _slider(_progress, (v) {
             _progress = v;
@@ -672,8 +702,29 @@ class _NowPlayingState extends State<NowPlaying> {
           Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
             _icon(_lyrics ? Icons.chat : Icons.chat_outlined, 24,
                 () => setState(() => _lyrics = !_lyrics)),
-            _icon(Icons.speaker_group_outlined, 24, () {}),
-            _icon(Icons.queue_music, 24, () {}),
+            _icon(_shuffle ? Icons.shuffle_on_outlined : Icons.shuffle, 24,
+                () => setState(() => _shuffle = !_shuffle)),
+            _icon(_repeat ? Icons.repeat_one_on_outlined : Icons.repeat, 24, () {
+              setState(() => _repeat = !_repeat);
+              AudiusService.instance.player
+                  .setLoopMode(_repeat ? LoopMode.one : LoopMode.off);
+            }),
+            PopupMenuButton<int>(
+              icon: const Icon(Icons.bedtime_outlined, color: Colors.white),
+              onSelected: (min) {
+                _sleep?.cancel();
+                if (min > 0) {
+                  _sleep = Timer(Duration(minutes: min),
+                      () => AudiusService.instance.pause());
+                }
+              },
+              itemBuilder: (_) => [
+                for (final m in [0, 15, 30, 60])
+                  PopupMenuItem(
+                      value: m,
+                      child: Text(m == 0 ? 'Sin temporizador' : '$m minutos')),
+              ],
+            ),
           ]),
         ]),
       ),
@@ -853,13 +904,22 @@ var _tracks = <(String, String)>[('Elige una canción', 'Pestaña Buscar')];
 var _ids = <String>[];
 final _track = ValueNotifier<int>(0);
 
+var _queue = <SongModel>[];
+var _shuffle = false;
+var _repeat = false;
+Timer? _sleep;
+
 void _skip(int step) {
-  _track.value = (_track.value + step) % _tracks.length;
+  _track.value = (_shuffle && step > 0
+          ? Random().nextInt(_tracks.length)
+          : _track.value + step) %
+      _tracks.length;
   _start(_track.value);
 }
 
 Future<void> _start(int index) async {
   if (_ids.isEmpty) return;
+  if (index < _queue.length) Library.addRecent(_queue[index]);
   try {
     await AudiusService.instance.playSong(_ids[index]);
   } catch (e) {
@@ -893,18 +953,67 @@ class SearchPage extends StatefulWidget {
 class _SearchPageState extends State<SearchPage> {
   List<SongModel> _songs = [];
   List<AlbumModel> _albums = [];
+  List<(String, String)> _artists = [];
+  Timer? _typing;
+  int _request = 0; // Descarta respuestas atrasadas
+
+  @override
+  void dispose() {
+    _typing?.cancel();
+    super.dispose();
+  }
+
+  /// Busca solo, medio segundo después de dejar de escribir.
+  void _suggest(String text) {
+    _typing?.cancel();
+    if (text.trim().length < 2) return;
+    _typing = Timer(const Duration(milliseconds: 500), () => _search(text));
+  }
+
+  Future<void> _openArtist(String id, String name) async {
+    _typing?.cancel();
+    final request = ++_request;
+    setState(() => _message = 'Abriendo artista…');
+    try {
+      final audio = AudiusService.instance;
+      final own = await audio.artistSongs(id);
+      final found = await audio.searchSongs(name);
+      final albums = await audio.searchAlbums(name);
+      if (!mounted || request != _request) return;
+      final ids = {for (final s in own) s.id};
+      final lower = name.toLowerCase();
+      setState(() {
+        _artists = [];
+        _albums = albums.where((a) => a.artist == name).toList();
+        _songs = [
+          ...own,
+          // Colaboraciones: otros artistas que lo nombran en el título
+          ...found.where((s) =>
+              !ids.contains(s.id) && s.title.toLowerCase().contains(lower)),
+        ];
+        _message = '$name · ${_songs.length} canciones';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _message = 'Error de conexión');
+    }
+  }
   String _message = 'Escribe y toca buscar';
 
   Future<void> _search(String text) async {
+    final request = ++_request;
     setState(() => _message = 'Buscando…');
     try {
+      final artists = await AudiusService.instance.searchArtists(text);
       final songs = await AudiusService.instance.searchSongs(text);
       final albums = await AudiusService.instance.searchAlbums(text);
-      if (!mounted) return;
+      if (!mounted || request != _request) return;
       setState(() {
+        _artists = artists;
         _songs = songs;
         _albums = albums;
-        _message = songs.isEmpty && albums.isEmpty ? 'Sin resultados' : '';
+        _message = songs.isEmpty && albums.isEmpty && artists.isEmpty
+            ? 'Sin resultados'
+            : '';
       });
     } catch (_) {
       if (mounted) setState(() => _message = 'Error de conexión');
@@ -935,6 +1044,7 @@ class _SearchPageState extends State<SearchPage> {
         TextField(
           textInputAction: TextInputAction.search,
           onSubmitted: _search,
+          onChanged: _suggest,
           decoration: const InputDecoration(
             hintText: 'Buscar canciones',
             prefixIcon: Icon(Icons.search),
@@ -942,6 +1052,13 @@ class _SearchPageState extends State<SearchPage> {
         ),
         if (_message.isNotEmpty)
           Padding(padding: const EdgeInsets.all(24), child: Text(_message)),
+        for (final (id, name) in _artists)
+          ListTile(
+            leading: const Icon(Icons.person),
+            title: Text(name),
+            subtitle: const Text('Artista'),
+            onTap: () => _openArtist(id, name),
+          ),
         for (final album in _albums)
           ListTile(
             leading: const Icon(Icons.album),
@@ -950,12 +1067,220 @@ class _SearchPageState extends State<SearchPage> {
             onTap: () => _openAlbum(album),
           ),
         for (var i = 0; i < _songs.length; i++)
-          ListTile(
-            title: Text(_songs[i].title),
-            subtitle: Text(_songs[i].artist),
-            onTap: () => widget.onPlay(_songs, i),
-          ),
+          songTile(_songs, i, widget.onPlay),
       ],
     );
   }
+}
+
+// ---------------- Guardado ----------------
+
+class Library {
+  static late SharedPreferences _prefs;
+  static var favorites = <SongModel>[];
+  static var recent = <SongModel>[];
+
+  static Future<void> load() async {
+    _prefs = await SharedPreferences.getInstance();
+    favorites = _read('favorites');
+    recent = _read('recent');
+  }
+
+  static List<SongModel> _read(String key) => [
+        for (final text in _prefs.getStringList(key) ?? <String>[])
+          _decode(jsonDecode(text) as Map<String, dynamic>)
+      ];
+
+  static SongModel _decode(Map<String, dynamic> m) => SongModel(
+      id: m['id'],
+      title: m['title'],
+      artist: m['artist'],
+      thumbnailUrl: m['art'],
+      duration: Duration(seconds: m['seconds']));
+
+  static void _save(String key, List<SongModel> songs) =>
+      _prefs.setStringList(key, [
+        for (final s in songs)
+          jsonEncode({
+            'id': s.id,
+            'title': s.title,
+            'artist': s.artist,
+            'art': s.thumbnailUrl,
+            'seconds': s.duration.inSeconds,
+          })
+      ]);
+
+  static bool isFav(SongModel s) => favorites.any((f) => f.id == s.id);
+
+  static void toggle(SongModel s) {
+    isFav(s) ? favorites.removeWhere((f) => f.id == s.id) : favorites.insert(0, s);
+    _save('favorites', favorites);
+  }
+
+  static void addRecent(SongModel s) {
+    recent.removeWhere((r) => r.id == s.id);
+    recent.insert(0, s);
+    if (recent.length > 30) recent.removeLast();
+    _save('recent', recent);
+  }
+}
+
+// ---------------- Pantallas ----------------
+
+typedef OnPlay = void Function(List<SongModel>, int);
+
+Widget songTile(List<SongModel> songs, int i, OnPlay onPlay) => ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox.square(
+          dimension: 48,
+          child: songs[i].thumbnailUrl.isEmpty
+              ? const Icon(Icons.music_note)
+              : Image.network(songs[i].thumbnailUrl,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => const Icon(Icons.music_note)),
+        ),
+      ),
+      title: Text(songs[i].title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(songs[i].artist),
+      onTap: () => onPlay(songs, i),
+    );
+
+Widget pageList(BuildContext context, String title, List<Widget> children) =>
+    ListView(
+      padding: EdgeInsets.fromLTRB(
+          16, MediaQuery.paddingOf(context).top + 56, 16, 140),
+      children: [
+        Text(title,
+            style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 12),
+        ...children,
+      ],
+    );
+
+class SongsPage extends StatefulWidget {
+  const SongsPage(
+      {super.key, required this.title, required this.onPlay, this.genre});
+  final String title;
+  final String? genre;
+  final OnPlay onPlay;
+
+  @override
+  State<SongsPage> createState() => _SongsPageState();
+}
+
+class _SongsPageState extends State<SongsPage> {
+  late var _future = AudiusService.instance.trending(widget.genre);
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<List<SongModel>>(
+        future: _future,
+        builder: (context, snap) {
+          final songs = snap.data ?? [];
+          return pageList(context, widget.title, [
+            if (snap.connectionState != ConnectionState.done)
+              const LinearProgressIndicator()
+            else if (snap.hasError)
+              TextButton(
+                onPressed: () => setState(() {
+                  _future = AudiusService.instance.trending(widget.genre);
+                }),
+                child: const Text('Error de conexión. Reintentar'),
+              ),
+            for (var i = 0; i < songs.length; i++)
+              songTile(songs, i, widget.onPlay),
+          ]);
+        },
+      );
+}
+
+class GenrePage extends StatelessWidget {
+  const GenrePage(
+      {super.key, required this.title, required this.onPlay, this.radio = false});
+  final String title;
+  final OnPlay onPlay;
+  final bool radio;
+
+  static const _genres = [
+    ('Latina', 'Latin'), ('Hip hop', 'Hip-Hop/Rap'), ('Pop', 'Pop'),
+    ('Rock', 'Rock'), ('Electrónica', 'Electronic'), ('R&B y soul', 'R&B/Soul'),
+    ('Reggae', 'Reggae'), ('Metal', 'Metal'), ('Jazz', 'Jazz'),
+    ('Clásica', 'Classical'), ('Lo-Fi', 'Lo-Fi'), ('Country', 'Country'),
+  ];
+
+  Future<void> _open(BuildContext context, String name, String genre) async {
+    if (!radio) {
+      await Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+              builder: (c) => Scaffold(
+                    appBar: AppBar(backgroundColor: Colors.transparent),
+                    body: SongsPage(
+                        title: name,
+                        genre: genre,
+                        onPlay: (songs, i) => onPlay(songs, i)),
+                  )));
+      return;
+    }
+    try {
+      final songs = await AudiusService.instance.trending(genre);
+      if (songs.isNotEmpty) onPlay(songs..shuffle(), 0);
+    } catch (e) {
+      debugPrint('Radio: $e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => pageList(context, title, [
+        GridView.count(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          physics: const NeverScrollableScrollPhysics(),
+          crossAxisCount: 2,
+          childAspectRatio: 1.7,
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+          children: [
+            for (final (i, g) in _genres.indexed)
+              Material(
+                color: Colors.primaries[(i * 5) % Colors.primaries.length]
+                    .shade700,
+                borderRadius: BorderRadius.circular(14),
+                child: InkWell(
+                  onTap: () => _open(context, g.$1, g.$2),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(g.$1,
+                        style: const TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.w700)),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ]);
+}
+
+class LibraryPage extends StatelessWidget {
+  const LibraryPage({super.key, required this.onPlay});
+  final OnPlay onPlay;
+
+  @override
+  Widget build(BuildContext context) => pageList(context, 'Biblioteca', [
+        for (final (name, songs) in [
+          ('Favoritos', Library.favorites),
+          ('Escuchado recientemente', Library.recent),
+        ]) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Text(name,
+                style:
+                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+          ),
+          if (songs.isEmpty) const Text('Todavía no hay canciones'),
+          for (var i = 0; i < songs.length; i++)
+            songTile(List.of(songs), i, onPlay),
+        ],
+      ]);
 }
