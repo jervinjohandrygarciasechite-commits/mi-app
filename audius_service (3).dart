@@ -120,6 +120,26 @@ class AudiusService {
   Future<List<SongModel>> albumSongs(String albumId) async =>
       _parse(await _get('/v1/playlists/$albumId/tracks'));
 
+  Future<List<SongModel>> trending([String? genre]) async => _parse(await _get(
+      '/v1/tracks/trending', {if (genre != null) 'genre': genre}));
+
+  /// Para canciones guardadas: así la notificación muestra sus datos.
+  void remember(List<SongModel> songs) {
+    for (final s in songs) {
+      _known[s.id] = s;
+    }
+  }
+
+  /// Cada artista es (id, nombre).
+  Future<List<(String, String)>> searchArtists(String query) async => [
+        for (final u in (await _get('/v1/users/search', {'query': query.trim()}))
+            .take(5))
+          ('${u['id']}', '${u['name']}'),
+      ];
+
+  Future<List<SongModel>> artistSongs(String userId) async =>
+      _parse(await _get('/v1/users/$userId/tracks', {'limit': '100'}));
+
   List<SongModel> _parse(List items) {
     final songs = <SongModel>[];
     for (final item in items) {
