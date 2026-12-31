@@ -13,7 +13,10 @@ class SongModel {
     required this.artist,
     required this.thumbnailUrl,
     required this.duration,
+    this.genre = '',
   });
+
+  final String genre;
 
   final String id;
   final String title;
@@ -172,6 +175,7 @@ class AudiusService {
         artist: '${item['user']?['name'] ?? 'Artista desconocido'}',
         thumbnailUrl: '${item['artwork']?['480x480'] ?? ''}',
         duration: duration,
+        genre: '${item['genre'] ?? ''}',
       );
       _known[song.id] = song;
       if (item['user']?['is_verified'] == true) _verified.add(song.id);
