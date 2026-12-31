@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'audius_service.dart';
+import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'dart:math';
 import 'package:just_audio/just_audio.dart' show LoopMode, ProcessingState;
@@ -400,6 +401,8 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AudiusService.init();
   await Library.load();
+  bentoTheme.value = Library.flag('Tema Bento', false);
+  AudiusService.verifiedOnly = Library.flag('Solo artistas verificados', false);
   runApp(
       MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -423,6 +426,7 @@ class _DemoScreenState extends State<DemoScreen> {
   final List<String> _pages = []; // Ajustes abiertos
   late final StreamSubscription<bool> _sub;
   StreamSubscription<dynamic>? _end;
+  StreamSubscription<Duration>? _save;
 
   @override
   void initState() {
@@ -433,15 +437,32 @@ class _DemoScreenState extends State<DemoScreen> {
         .map((s) => s.processingState)
         .distinct()
         .listen((state) {
-      if (state == ProcessingState.completed) _skip(1);
+      if (state == ProcessingState.completed &&
+          Library.flag('Reproducción automática', true)) _skip(1);
     });
     _track.addListener(_refresh);
+    // Recupera la última sesión
+    if (Library.flag('Continuar donde quedé', true) && _ids.isEmpty) {
+      final (songs, index, at) = Library.session();
+      if (songs.isNotEmpty) {
+        _queue = songs;
+        _ids = [for (final s in songs) s.id];
+        _tracks = [for (final s in songs) (s.title, s.artist)];
+        _track.value = index;
+        _resumeAt = at;
+        AudiusService.instance.remember(songs);
+      }
+    }
+    _save = AudiusService.instance.positionStream.listen((p) {
+      if (p.inSeconds > 0 && p.inSeconds % 5 == 0) Library.savePosition(p);
+    });
   }
 
   @override
   void dispose() {
     _sub.cancel();
     _end?.cancel();
+    _save?.cancel();
     _track.removeListener(_refresh);
     super.dispose();
   }
@@ -453,11 +474,14 @@ class _DemoScreenState extends State<DemoScreen> {
         2 => GenrePage(title: 'Radio', onPlay: _play, radio: true),
         3 => LibraryPage(onPlay: _play),
         4 => SearchPage(onPlay: _play),
-        _ => SongsPage(title: 'Inicio', onPlay: _play),
+        _ => bentoTheme.value
+            ? BentoHome(onPlay: _play)
+            : SongsPage(title: 'Inicio', onPlay: _play),
       };
 
   void _play(List<SongModel> songs, int index) {
     _queue = List.of(songs);
+    _played.clear();
     AudiusService.instance.remember(songs);
     _ids = [for (final s in songs) s.id];
     _tracks = [for (final s in songs) (s.title, s.artist)];
@@ -477,8 +501,17 @@ class _DemoScreenState extends State<DemoScreen> {
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) setState(() => _pages.removeLast());
       },
-      child: Scaffold(
-      backgroundColor: Colors.black,
+      child: ValueListenableBuilder<bool>(
+        valueListenable: bentoTheme,
+        builder: (context, bento, scaffold) => Stack(children: [
+          Positioned.fill(
+              child: bento
+                  ? const MeshBackground()
+                  : const ColoredBox(color: Colors.black)),
+          scaffold!,
+        ]),
+        child: Scaffold(
+      backgroundColor: Colors.transparent,
       extendBody: true, // El contenido pasa por detrás: así se ve el blur
       // Al bajar se contrae; al subir se expande.
       body: NotificationListener<UserScrollNotification>(
@@ -543,6 +576,7 @@ class _DemoScreenState extends State<DemoScreen> {
             )
           : null,
       ),
+      ),
     );
   }
 }
@@ -563,8 +597,103 @@ class _NowPlayingState extends State<NowPlaying> {
   bool _lyrics = false;
   double _progress = 0, _volume = 1;
 
-  // Texto de ejemplo: carga aquí la letra desde tu fuente con licencia.
-  final _lines = List.generate(8, (i) => 'Línea de ejemplo ${i + 1} de la letra');
+  // Letra desde LRCLIB (base comunitaria): (momento, texto)
+  List<(Duration?, String)> _lines = [];
+  String _status = 'Buscando letra…';
+  String? _lyricsFor;
+  Duration _now = Duration.zero;
+  final _currentKey = GlobalKey();
+  int _shown = -1;
+
+  Future<void> _loadLyrics(SongModel song) async {
+    _lyricsFor = song.id;
+    _lines = [];
+    _status = 'Buscando letra…';
+    _shown = -1;
+    String clean(String t) => t
+        .replaceAll(RegExp(r'^\d+\s*[-.]\s*'), '')
+        .replaceAll(RegExp(r'[\(\[].*?[\)\]]'), '')
+        .trim()
+        .toLowerCase();
+    var lines = <(Duration?, String)>[];
+    try {
+      final response = await http.get(Uri.https('lrclib.net', '/api/search', {
+        'track_name': clean(song.title),
+        'artist_name': song.artist,
+      })).timeout(const Duration(seconds: 15));
+      // Solo se acepta si la duración coincide, para no mostrar otra letra.
+      for (final item in jsonDecode(utf8.decode(response.bodyBytes)) as List) {
+        final seconds = (item['duration'] as num? ?? 0).toDouble();
+        if ((seconds - song.duration.inSeconds).abs() > 4) continue;
+        final synced = item['syncedLyrics'] as String?;
+        final plain = item['plainLyrics'] as String?;
+        if (synced != null) {
+          final format = RegExp(r'^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$');
+          for (final row in synced.split('\n')) {
+            final m = format.firstMatch(row);
+            if (m == null) continue;
+            final ms = int.parse(m[1]!) * 60000 +
+                (double.parse(m[2]!) * 1000).round();
+            lines.add((Duration(milliseconds: ms), m[3]!));
+          }
+        } else if (plain != null) {
+          lines = [for (final row in plain.split('\n')) (null, row)];
+        }
+        if (lines.isNotEmpty) break;
+      }
+    } catch (_) {
+      lines = [];
+    }
+    if (!mounted || _lyricsFor != song.id) return;
+    setState(() {
+      _lines = lines;
+      _status = 'Letra no disponible para esta canción';
+    });
+  }
+
+  Widget _lyricsView() {
+    if (_lines.isEmpty) return Center(child: Text(_status));
+    final current =
+        _lines.lastIndexWhere((l) => l.$1 != null && l.$1! <= _now);
+    if (current != _shown) {
+      _shown = current;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final line = _currentKey.currentContext;
+        if (line != null) {
+          Scrollable.ensureVisible(line,
+              alignment: 0.35, duration: const Duration(milliseconds: 300));
+        }
+      });
+    }
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < _lines.length; i++)
+            InkWell(
+              key: i == current ? _currentKey : null,
+              onTap: () {
+                final time = _lines[i].$1;
+                if (time != null) AudiusService.instance.seek(time);
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Text(
+                  _lines[i].$2,
+                  style: TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                    color: _lines[i].$1 == null || i == current
+                        ? Colors.white
+                        : Colors.white38,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   void _change(int step) => setState(() {
         _skip(step);
@@ -577,6 +706,7 @@ class _NowPlayingState extends State<NowPlaying> {
   void initState() {
     super.initState();
     _position = AudiusService.instance.positionStream.listen((p) {
+      _now = p;
       final total = AudiusService.instance.player.duration?.inMilliseconds ?? 0;
       if (total > 0) {
         setState(() => _progress = (p.inMilliseconds / total).clamp(0.0, 1.0));
@@ -605,7 +735,9 @@ class _NowPlayingState extends State<NowPlaying> {
 
   @override
   Widget build(BuildContext context) {
-    final current = (_progress * (_lines.length - 1)).round();
+    if (_queue.isNotEmpty && _lyricsFor != _queue[_track.value].id) {
+      _loadLyrics(_queue[_track.value]);
+    }
     return Container(
       height: MediaQuery.sizeOf(context).height,
       padding: const EdgeInsets.fromLTRB(20, 40, 20, 24),
@@ -627,30 +759,9 @@ class _NowPlayingState extends State<NowPlaying> {
                   _swipe(d, () => _change(1), () => _change(-1)),
               child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 300),
-              child: _lyrics
-                  ? ListView(
-                      key: const ValueKey('letra'),
-                      children: [
-                        for (var i = 0; i < _lines.length; i++)
-                          InkWell(
-                            onTap: () => setState(
-                                () => _progress = i / (_lines.length - 1)),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 10),
-                              child: Text(
-                                _lines[i],
-                                style: TextStyle(
-                                  fontSize: 24,
-                                  fontWeight: FontWeight.w800,
-                                  color: i == current
-                                      ? Colors.white
-                                      : Colors.white38,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    )
+              child: _lyrics && _lines.isNotEmpty
+                  ? KeyedSubtree(
+                      key: const ValueKey('letra'), child: _lyricsView())
                   : _queue.isNotEmpty &&
                           _queue[_track.value].thumbnailUrl.isNotEmpty
                       ? Center(
@@ -700,8 +811,9 @@ class _NowPlayingState extends State<NowPlaying> {
             AudiusService.instance.player.setVolume(v);
           }),
           Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-            _icon(_lyrics ? Icons.chat : Icons.chat_outlined, 24,
-                () => setState(() => _lyrics = !_lyrics)),
+            if (_lines.isNotEmpty && Library.flag('Mostrar letras', true))
+              _icon(_lyrics ? Icons.chat : Icons.chat_outlined, 24,
+                  () => setState(() => _lyrics = !_lyrics)),
             _icon(_shuffle ? Icons.shuffle_on_outlined : Icons.shuffle, 24,
                 () => setState(() => _shuffle = !_shuffle)),
             _icon(_repeat ? Icons.repeat_one_on_outlined : Icons.repeat, 24, () {
@@ -739,92 +851,15 @@ class _NowPlayingState extends State<NowPlaying> {
 const _settings = <String, List<List<(IconData, String, String, Object)>>>{
   'Ajustes': [
     [
-      (Icons.person_outline, 'Cuenta e integraciones', '', ''),
-      (Icons.computer, 'Conectar con el PC', 'Por Wi-Fi o USB', ''),
+      (Icons.history, 'Continuar donde quedé', 'Recuerda canción y minuto', true),
+      (Icons.playlist_play, 'Reproducción automática', 'Pasa a la siguiente', true),
+      (Icons.verified_outlined, 'Solo artistas verificados', 'Menos resultados', false),
+      (Icons.lyrics_outlined, 'Mostrar letras', 'Si la canción tiene', true),
+      (Icons.dashboard_outlined, 'Tema Bento', 'Cristal y degradado', false),
     ],
-    [
-      (Icons.source_outlined, 'Fuentes', 'Origen del audio y prioridad', ''),
-      (Icons.wifi, 'Con Wi-Fi', '', 'Sin pérdida'),
-      (Icons.signal_cellular_alt, 'Con datos móviles', '', 'Sin pérdida'),
-      (Icons.surround_sound, 'Dolby Atmos', 'Sonido envolvente', true),
-    ],
-    [
-      (Icons.download_outlined, 'Descargas', '', ''),
-      (Icons.lock_outline, 'Pantalla de bloqueo', '', ''),
-    ],
-    [
-      (Icons.play_circle_outline, 'Reproducción', '', ''),
-      (Icons.brush_outlined, 'Apariencia', '', ''),
-      (Icons.storage, 'Almacenamiento', '', ''),
-      (Icons.shield_outlined, 'Privacidad', '', ''),
-    ],
-  ],
-  'Reproducción': [
-    [
-      (Icons.compare_arrows, 'Fundido entre canciones', 'Mezcla el final con el inicio', false),
-      (Icons.all_inclusive, 'Sin pausas', 'Útil en álbumes continuos', true),
-      (Icons.equalizer, 'Normalizar volumen', 'Mismo nivel en todas', true),
-      (Icons.fast_forward, 'Omitir silencios', '', false),
-    ],
-    [
-      (Icons.playlist_play, 'Reproducción automática', 'Sigue con música similar', true),
-      (Icons.headphones, 'Pausar al desconectar audífonos', '', true),
-    ],
-  ],
-  'Apariencia': [
-    [
-      (Icons.palette_outlined, 'Colores según la portada', '', true),
-      (Icons.contrast, 'Negro puro', 'Ahorra batería en OLED', false),
-      (Icons.blur_off, 'Reducir transparencia', 'Mejora la legibilidad', false),
-      (Icons.motion_photos_off_outlined, 'Reducir animaciones', '', false),
-    ],
-  ],
-  'Almacenamiento': [
-    [
-      (Icons.folder_outlined, 'Guardar en caché', 'Al escuchar canciones', true),
-      (Icons.sd_storage_outlined, 'Limpiar caché automáticamente', '', false),
-    ],
-  ],
-  'Privacidad': [
-    [
-      (Icons.history_toggle_off, 'Pausar historial de escucha', '', false),
-      (Icons.manage_search, 'Pausar historial de búsqueda', '', false),
-    ],
-  ],
-  'Descargas': [
-    [
-      (Icons.download_outlined, 'Calidad de descarga', '', 'Sin pérdida'),
-      (Icons.wifi, 'Descargar solo con Wi-Fi', '', true),
-      (Icons.ios_share, 'Exportar descargas compatibles', '', false),
-      (Icons.sync, 'Mantener playlists actualizadas', '', false),
-      (Icons.favorite_border, 'Descargar lo que te gusta', '', false),
-    ],
-  ],
-  'Pantalla de bloqueo': [
-    [
-      (Icons.lock_outline, 'Reproductor en pantalla de bloqueo', '', true),
-      (Icons.pause_circle_outline, 'Mostrar en pausa', '', false),
-      (Icons.animation, 'Portada animada', '', true),
-      (Icons.aspect_ratio, 'Portada alta', 'Formato 3:4', true),
-      (Icons.light_mode_outlined, 'Mantener pantalla encendida', '', false),
-    ],
-  ],
-  'Conectar con el PC': [
-    [
-      (Icons.wifi, 'Visible para tu PC', 'En esta red', true),
-      (Icons.smartphone, 'Nombre', '', 'Mi teléfono'),
-    ],
-  ],
-  'Fuentes': [
-    [
-      (Icons.graphic_eq, 'JioSaavn', 'Fuente opcional', false),
-      (Icons.play_circle_outline, 'YouTube Music', '', 'Siempre activo'),
-      (Icons.add, 'Añadir un complemento', '', ''),
-    ],
+    [(Icons.delete_outline, 'Borrar historial', 'Recientes y sesión', '')],
   ],
 };
-
-final _switches = <String, bool>{}; // Se conserva mientras la app esté abierta
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -881,8 +916,8 @@ class _SettingsPageState extends State<SettingsPage> {
         title: Text(title),
         subtitle: subtitle,
         activeTrackColor: const Color(0xFF34C759),
-        value: _switches[title] ?? control,
-        onChanged: (v) => setState(() => _switches[title] = v),
+        value: Library.flag(title, control),
+        onChanged: (v) => setState(() => Library.setFlag(title, v)),
       );
     }
     return ListTile(
@@ -893,7 +928,11 @@ class _SettingsPageState extends State<SettingsPage> {
         Text('$control', style: const TextStyle(color: Colors.white54)),
         const Icon(Icons.chevron_right, color: Colors.white38),
       ]),
-      onTap: _settings.containsKey(title) ? () => widget.onOpen(title) : null,
+      onTap: () {
+        Library.clearHistory();
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Historial borrado')));
+      },
     );
   }
 }
@@ -906,20 +945,36 @@ final _track = ValueNotifier<int>(0);
 
 var _queue = <SongModel>[];
 var _shuffle = false;
+var _resumeAt = Duration.zero;
+final _played = <int>{};
 var _repeat = false;
 Timer? _sleep;
 
 void _skip(int step) {
-  _track.value = (_shuffle && step > 0
-          ? Random().nextInt(_tracks.length)
-          : _track.value + step) %
-      _tracks.length;
+  if (_shuffle && step > 0) {
+    _played.add(_track.value);
+    var left = [
+      for (var i = 0; i < _tracks.length; i++)
+        if (!_played.contains(i)) i
+    ];
+    if (left.isEmpty) {
+      _played.clear();
+      left = [for (var i = 0; i < _tracks.length; i++) i];
+    }
+    _track.value = left[Random().nextInt(left.length)];
+  } else {
+    _track.value = (_track.value + step) % _tracks.length;
+  }
   _start(_track.value);
 }
 
 Future<void> _start(int index) async {
   if (_ids.isEmpty) return;
-  if (index < _queue.length) Library.addRecent(_queue[index]);
+  if (index < _queue.length) {
+    Library.addRecent(_queue[index]);
+    Library.saveSession(_queue, index);
+  }
+  _resumeAt = Duration.zero;
   try {
     await AudiusService.instance.playSong(_ids[index]);
   } catch (e) {
@@ -929,7 +984,15 @@ Future<void> _start(int index) async {
 
 void _toggle() {
   final audio = AudiusService.instance;
-  audio.player.playing ? audio.pause() : audio.resume();
+  if (audio.player.audioSource == null) {
+    final at = _resumeAt;
+    _start(_track.value).then((_) => audio.seek(at));
+  } else if (audio.player.playing) {
+    Library.savePosition(audio.player.position);
+    audio.pause();
+  } else {
+    audio.resume();
+  }
 }
 
 /// Deslizar a la izquierda: siguiente. A la derecha: anterior.
@@ -953,7 +1016,7 @@ class SearchPage extends StatefulWidget {
 class _SearchPageState extends State<SearchPage> {
   List<SongModel> _songs = [];
   List<AlbumModel> _albums = [];
-  List<(String, String)> _artists = [];
+  List<(String, String, String)> _artists = [];
   Timer? _typing;
   int _request = 0; // Descarta respuestas atrasadas
 
@@ -977,19 +1040,13 @@ class _SearchPageState extends State<SearchPage> {
     try {
       final audio = AudiusService.instance;
       final own = await audio.artistSongs(id);
-      final found = await audio.searchSongs(name);
       final albums = await audio.searchAlbums(name);
       if (!mounted || request != _request) return;
-      final ids = {for (final s in own) s.id};
-      final lower = name.toLowerCase();
       setState(() {
         _artists = [];
         _albums = albums.where((a) => a.artist == name).toList();
         _songs = [
           ...own,
-          // Colaboraciones: otros artistas que lo nombran en el título
-          ...found.where((s) =>
-              !ids.contains(s.id) && s.title.toLowerCase().contains(lower)),
         ];
         _message = '$name · ${_songs.length} canciones';
       });
@@ -1052,16 +1109,22 @@ class _SearchPageState extends State<SearchPage> {
         ),
         if (_message.isNotEmpty)
           Padding(padding: const EdgeInsets.all(24), child: Text(_message)),
-        for (final (id, name) in _artists)
+        for (final (id, name, photo) in _artists)
           ListTile(
-            leading: const Icon(Icons.person),
+            leading: CircleAvatar(
+              radius: 28,
+              backgroundImage: photo.isEmpty ? null : NetworkImage(photo),
+              child: photo.isEmpty ? const Icon(Icons.person) : null,
+            ),
             title: Text(name),
             subtitle: const Text('Artista'),
             onTap: () => _openArtist(id, name),
           ),
         for (final album in _albums)
           ListTile(
-            leading: const Icon(Icons.album),
+            leading: album.art.isEmpty
+                ? const Icon(Icons.album)
+                : Image.network(album.art, width: 56, height: 56),
             title: Text(album.title),
             subtitle: Text('Álbum · ${album.artist}'),
             onTap: () => _openAlbum(album),
@@ -1117,6 +1180,40 @@ class Library {
     _save('favorites', favorites);
   }
 
+  static bool flag(String key, Object fallback) =>
+      _prefs.getBool(key) ?? fallback == true;
+
+  static void setFlag(String key, bool value) {
+    _prefs.setBool(key, value);
+    if (key == 'Tema Bento') bentoTheme.value = value;
+    if (key == 'Solo artistas verificados') AudiusService.verifiedOnly = value;
+  }
+
+  static void saveSession(List<SongModel> songs, int index) {
+    final from = index > 25 ? index - 25 : 0;
+    _save('session', songs.skip(from).take(50).toList());
+    _prefs.setInt('index', index - from);
+    _prefs.setInt('position', 0);
+  }
+
+  static void savePosition(Duration p) => _prefs.setInt('position', p.inSeconds);
+
+  static (List<SongModel>, int, Duration) session() {
+    final songs = _read('session');
+    final index = _prefs.getInt('index') ?? 0;
+    return (
+      songs,
+      index < songs.length ? index : 0,
+      Duration(seconds: _prefs.getInt('position') ?? 0)
+    );
+  }
+
+  static void clearHistory() {
+    recent.clear();
+    _prefs.remove('recent');
+    _prefs.remove('session');
+  }
+
   static void addRecent(SongModel s) {
     recent.removeWhere((r) => r.id == s.id);
     recent.insert(0, s);
@@ -1134,7 +1231,7 @@ Widget songTile(List<SongModel> songs, int i, OnPlay onPlay) => ListTile(
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(8),
         child: SizedBox.square(
-          dimension: 48,
+          dimension: 58,
           child: songs[i].thumbnailUrl.isEmpty
               ? const Icon(Icons.music_note)
               : Image.network(songs[i].thumbnailUrl,
@@ -1187,6 +1284,12 @@ class _SongsPageState extends State<SongsPage> {
                   _future = AudiusService.instance.trending(widget.genre);
                 }),
                 child: const Text('Error de conexión. Reintentar'),
+              ),
+            if (songs.isNotEmpty)
+              FilledButton.icon(
+                icon: const Icon(Icons.shuffle),
+                label: const Text('Mezclar'),
+                onPressed: () => widget.onPlay(List.of(songs)..shuffle(), 0),
               ),
             for (var i = 0; i < songs.length; i++)
               songTile(songs, i, widget.onPlay),
@@ -1251,9 +1354,11 @@ class GenrePage extends StatelessWidget {
                   onTap: () => _open(context, g.$1, g.$2),
                   child: Padding(
                     padding: const EdgeInsets.all(12),
-                    child: Text(g.$1,
-                        style: const TextStyle(
-                            fontSize: 17, fontWeight: FontWeight.w700)),
+                    child: radio
+                        ? _RadioLabel(name: g.$1, genre: g.$2)
+                        : Text(g.$1,
+                            style: const TextStyle(
+                                fontSize: 17, fontWeight: FontWeight.w700)),
                   ),
                 ),
               ),
@@ -1284,3 +1389,207 @@ class LibraryPage extends StatelessWidget {
         ],
       ]);
 }
+
+class _RadioLabel extends StatefulWidget {
+  const _RadioLabel({required this.name, required this.genre});
+  final String name, genre;
+
+  @override
+  State<_RadioLabel> createState() => _RadioLabelState();
+}
+
+class _RadioLabelState extends State<_RadioLabel> {
+  late final _top = AudiusService.instance
+      .trending(widget.genre)
+      .then<SongModel?>((l) => l.isEmpty ? null : l.first)
+      .catchError((_) => null);
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<SongModel?>(
+        future: _top,
+        builder: (context, snap) {
+          final song = snap.data;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(widget.name,
+                  style: const TextStyle(
+                      fontSize: 17, fontWeight: FontWeight.w700)),
+              const Spacer(),
+              if (song != null)
+                Row(children: [
+                  CircleAvatar(
+                    radius: 16,
+                    backgroundImage: song.thumbnailUrl.isEmpty
+                        ? null
+                        : NetworkImage(song.thumbnailUrl),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(song.artist,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ),
+                ]),
+            ],
+          );
+        },
+      );
+}
+
+// ---------------- Tema Bento ----------------
+
+final bentoTheme = ValueNotifier<bool>(false);
+
+/// Degradado de malla (manchas de color) con grano.
+class MeshBackground extends StatelessWidget {
+  const MeshBackground({super.key});
+
+  @override
+  Widget build(BuildContext context) => const RepaintBoundary(
+        child: CustomPaint(painter: _MeshPainter(), size: Size.infinite),
+      );
+}
+
+class _MeshPainter extends CustomPainter {
+  const _MeshPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final area = Offset.zero & size;
+    canvas.drawRect(area, Paint()..color = const Color(0xFF0B0820));
+    const blobs = [
+      (Alignment(-0.9, -0.8), Color(0xFF7C3AED)),
+      (Alignment(1.0, -0.3), Color(0xFF06B6D4)),
+      (Alignment(-0.8, 0.5), Color(0xFFDB2777)),
+      (Alignment(0.8, 1.0), Color(0xFF2563EB)),
+    ];
+    for (final (where, color) in blobs) {
+      final center = where.alongSize(size);
+      final rect = Rect.fromCircle(center: center, radius: size.width * 0.9);
+      canvas.drawRect(
+        area,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [color.withValues(alpha: 0.75), color.withValues(alpha: 0)],
+          ).createShader(rect),
+      );
+    }
+    final random = Random(7); // Semilla fija: el grano no parpadea
+    final grain = [
+      for (var i = 0; i < 9000; i++)
+        Offset(random.nextDouble() * size.width,
+            random.nextDouble() * size.height)
+    ];
+    canvas.drawPoints(
+      PointMode.points,
+      grain,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.13)
+        ..strokeWidth = 1.2,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class BentoHome extends StatefulWidget {
+  const BentoHome({super.key, required this.onPlay});
+  final OnPlay onPlay;
+
+  @override
+  State<BentoHome> createState() => _BentoHomeState();
+}
+
+class _BentoHomeState extends State<BentoHome> {
+  var _future = AudiusService.instance.trending();
+
+  Widget _tile(List<SongModel> songs, int i, double height) {
+    if (i >= songs.length) return SizedBox(height: height);
+    final song = songs[i];
+    final radius = BorderRadius.circular(24);
+    return ClipRRect(
+      borderRadius: radius,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: Material(
+          color: Colors.white.withValues(alpha: 0.10),
+          shape: RoundedRectangleBorder(
+            borderRadius: radius,
+            side: BorderSide(color: Colors.white.withValues(alpha: 0.22)),
+          ),
+          child: InkWell(
+            onTap: () => widget.onPlay(songs, i),
+            child: SizedBox(
+              height: height,
+              width: double.infinity,
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(16),
+                        child: song.thumbnailUrl.isEmpty
+                            ? const Center(child: Icon(Icons.music_note))
+                            : Image.network(song.thumbnailUrl,
+                                width: double.infinity, fit: BoxFit.cover),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(song.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    Text(song.artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 12, color: Colors.white70)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<List<SongModel>>(
+        future: _future,
+        builder: (context, snap) {
+          final songs = snap.data ?? [];
+          const gap = SizedBox(width: 10, height: 10);
+          return pageList(context, 'Inicio', [
+            if (snap.connectionState != ConnectionState.done)
+              const LinearProgressIndicator()
+            else if (snap.hasError)
+              TextButton(
+                onPressed: () => setState(() {
+                  _future = AudiusService.instance.trending();
+                }),
+                child: const Text('Error de conexión. Reintentar'),
+              ),
+            // Bloques de cinco: grande, dos pequeños y dos medianos
+            for (var i = 0; i < songs.length && i < 25; i += 5) ...[
+              _tile(songs, i, 300),
+              gap,
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(flex: 3, child: _tile(songs, i + 1, 230)),
+                gap,
+                Expanded(flex: 2, child: _tile(songs, i + 2, 230)),
+              ]),
+              gap,
+              Row(children: [
+                Expanded(child: _tile(songs, i + 3, 180)),
+                gap,
+                Expanded(child: _tile(songs, i + 4, 180)),
+              ]),
+              gap,
+            ],
+          ]);
+        },
+      );
