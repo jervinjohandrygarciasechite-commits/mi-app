@@ -18,6 +18,7 @@ jobs:
       - run: flutter pub add just_audio:^0.10.6 just_audio_background:^0.0.1-beta.17 http shared_preferences
         working-directory: app
       - run: |
+          sudo apt-get update && sudo apt-get install -y imagemagick
           f=$(ls icono*.png | tail -n 1)
           for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
             convert "$f" -resize ${d#*:}x${d#*:} app/android/app/src/main/res/mipmap-${d%:*}/ic_launcher.png
