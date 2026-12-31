@@ -438,7 +438,9 @@ class _DemoScreenState extends State<DemoScreen> {
         .distinct()
         .listen((state) {
       if (state == ProcessingState.completed &&
-          Library.flag('Reproducción automática', true)) _skip(1);
+          Library.flag('Reproducción automática', true)) {
+        _next();
+      }
     });
     _track.addListener(_refresh);
     // Recupera la última sesión
@@ -853,6 +855,7 @@ const _settings = <String, List<List<(IconData, String, String, Object)>>>{
     [
       (Icons.history, 'Continuar donde quedé', 'Recuerda canción y minuto', true),
       (Icons.playlist_play, 'Reproducción automática', 'Pasa a la siguiente', true),
+      (Icons.auto_awesome, 'Música similar', 'Al terminar la lista', true),
       (Icons.verified_outlined, 'Solo artistas verificados', 'Menos resultados', false),
       (Icons.lyrics_outlined, 'Mostrar letras', 'Si la canción tiene', true),
       (Icons.dashboard_outlined, 'Tema Bento', 'Cristal y degradado', false),
@@ -966,6 +969,43 @@ void _skip(int step) {
     _track.value = (_track.value + step) % _tracks.length;
   }
   _start(_track.value);
+}
+
+/// Avanza; si la lista se acabó, antes añade canciones parecidas.
+Future<void> _next() async {
+  final ended = _shuffle
+      ? _played.length >= _tracks.length - 1
+      : _track.value == _tracks.length - 1;
+  if (ended && !_repeat && Library.flag('Música similar', true)) {
+    await _addSimilar();
+  }
+  _skip(1);
+}
+
+/// Mismo artista y mismo género, sin repetir las de la lista.
+Future<void> _addSimilar() async {
+  if (_queue.isEmpty) return;
+  final song = _queue[_track.value];
+  final audio = AudiusService.instance;
+  try {
+    final found = [
+      ...(await audio.searchSongs(song.artist)).take(10),
+      if (song.genre.isNotEmpty)
+        ...((await audio.trending(song.genre))..shuffle()).take(15),
+    ];
+    final seen = {for (final s in _queue) s.id};
+    final fresh = [
+      for (final s in found)
+        if (seen.add(s.id)) s
+    ];
+    if (fresh.isEmpty) return;
+    audio.remember(fresh);
+    _queue = [..._queue, ...fresh];
+    _ids = [for (final s in _queue) s.id];
+    _tracks = [for (final s in _queue) (s.title, s.artist)];
+  } catch (e) {
+    debugPrint('Sin canciones similares: $e');
+  }
 }
 
 Future<void> _start(int index) async {
@@ -1159,7 +1199,8 @@ class Library {
       title: m['title'],
       artist: m['artist'],
       thumbnailUrl: m['art'],
-      duration: Duration(seconds: m['seconds']));
+      duration: Duration(seconds: m['seconds']),
+      genre: m['genre'] ?? '');
 
   static void _save(String key, List<SongModel> songs) =>
       _prefs.setStringList(key, [
@@ -1170,6 +1211,7 @@ class Library {
             'artist': s.artist,
             'art': s.thumbnailUrl,
             'seconds': s.duration.inSeconds,
+            'genre': s.genre,
           })
       ]);
 
