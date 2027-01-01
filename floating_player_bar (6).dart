@@ -791,6 +791,8 @@ class _NowPlayingState extends State<NowPlaying> {
             ),
             ),
           ),
+          if (Library.flag('Visualizador', true))
+            AudioVisualizer(playing: _playing),
           ListTile(
             contentPadding: EdgeInsets.zero,
             title: Text(_tracks[_track.value].$1,
@@ -870,6 +872,7 @@ const _settings = <String, List<List<(IconData, String, String, Object)>>>{
       (Icons.verified_outlined, 'Solo artistas verificados', 'Menos resultados', false),
       (Icons.lyrics_outlined, 'Mostrar letras', 'Si la canción tiene', true),
       (Icons.dashboard_outlined, 'Tema Bento', 'Cristal y degradado', false),
+      (Icons.graphic_eq, 'Visualizador', 'Animación al reproducir', true),
     ],
     [
       (Icons.computer, 'Conectar con el PC', '', ''),
@@ -1757,4 +1760,104 @@ class _BentoHomeState extends State<BentoHome> {
           ]);
         },
       );
+}
+
+// ---------------- Visualizador ----------------
+
+/// Cápsula de cristal con cuatro barras y olas de colores.
+/// Es una animación: no analiza el sonido real.
+class AudioVisualizer extends StatefulWidget {
+  const AudioVisualizer({super.key, required this.playing});
+  final bool playing;
+
+  @override
+  State<AudioVisualizer> createState() => _AudioVisualizerState();
+}
+
+class _AudioVisualizerState extends State<AudioVisualizer>
+    with SingleTickerProviderStateMixin {
+  late final _clock = AnimationController(
+      vsync: this, duration: const Duration(seconds: 4));
+
+  void _sync() => widget.playing ? _clock.repeat() : _clock.stop();
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(AudioVisualizer old) {
+    super.didUpdateWidget(old);
+    if (old.playing != widget.playing) _sync();
+  }
+
+  @override
+  void dispose() {
+    _clock.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(48),
+        child: Container(
+          height: 96,
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: Colors.black26,
+            borderRadius: BorderRadius.circular(48),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: RepaintBoundary(
+            child: CustomPaint(painter: _VisualizerPainter(_clock)),
+          ),
+        ),
+      );
+}
+
+class _VisualizerPainter extends CustomPainter {
+  _VisualizerPainter(this.clock) : super(repaint: clock);
+  final Animation<double> clock;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final t = clock.value * 2 * pi;
+    const colors = [Color(0xFF2563EB), Color(0xFF22C55E), Color(0xFFFACC15),
+      Color(0xE6FFFFFF)];
+    for (var w = 0; w < colors.length; w++) {
+      final path = Path()..moveTo(0, size.height);
+      for (var x = 0.0; x <= size.width; x += 6) {
+        final k = x / size.width;
+        final wave = sin(k * (5 + w) + t * (w.isEven ? 2 : -3) + w) +
+            sin(k * 11 - t * (w + 1));
+        final y = size.height * (0.72 + w * 0.05) -
+            wave * 9 * sin(k * pi);
+        path.lineTo(x, y);
+      }
+      path
+        ..lineTo(size.width, size.height)
+        ..close();
+      canvas.drawPath(path, Paint()..color = colors[w]);
+    }
+    final bar = Paint()..color = const Color(0xFFBDF4FF);
+    for (var i = 0; i < 4; i++) {
+      final level = 0.5 + 0.5 * sin(t * (3 + i) + i * 1.7);
+      final height = 16 + 30 * level;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(
+              center: Offset(size.width / 2 + (i - 1.5) * 28, 34),
+              width: 18,
+              height: height),
+          const Radius.circular(9),
+        ),
+        bar,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_VisualizerPainter old) => false;
 }
