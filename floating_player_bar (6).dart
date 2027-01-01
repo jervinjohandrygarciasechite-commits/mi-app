@@ -48,7 +48,13 @@ class GlassCapsule extends StatelessWidget {
                 ],
               ),
             ),
-            child: Material(type: MaterialType.transparency, child: child),
+            child: ColoredBox(
+              color: Library.flag('Reducir transparencia', false)
+                  ? const Color(0xFF161616)
+                  : Colors.transparent,
+              child:
+                  Material(type: MaterialType.transparency, child: child),
+            ),
           ),
         ),
       ),
@@ -296,13 +302,14 @@ class _LiquidTabsState extends State<_LiquidTabs> {
   Widget _liquid(double x, double target, double tabWidth) {
     // Cuanto más lejos está del destino, más se estira la gota.
     final stretch = (target - x).abs().clamp(0.0, 1.0);
-    final held = _drag != null || _touched;
+    final held = (_drag != null || _touched) &&
+        !Library.flag('Reducir animaciones', false);
     final v = widget.visibility;
     return Stack(
       clipBehavior: Clip.none, // La gota sobresale de la barra
       fit: StackFit.expand,
       children: [
-        const GlassCapsule(child: SizedBox.expand()),
+        GlassCapsule(child: const SizedBox.expand()),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4),
           child: Opacity(
@@ -402,6 +409,9 @@ Future<void> main() async {
   await AudiusService.init();
   await Library.load();
   bentoTheme.value = Library.flag('Tema Bento', false);
+  if (Library.flag('Omitir silencios', false)) {
+    AudiusService.instance.player.setSkipSilenceEnabled(true);
+  }
   AudiusService.verifiedOnly = Library.flag('Solo artistas verificados', false);
   runApp(
       MaterialApp(
@@ -457,6 +467,7 @@ class _DemoScreenState extends State<DemoScreen> {
     }
     _save = AudiusService.instance.positionStream.listen((p) {
       if (p.inSeconds > 0 && p.inSeconds % 5 == 0) Library.savePosition(p);
+      _fade(p);
     });
   }
 
@@ -507,7 +518,7 @@ class _DemoScreenState extends State<DemoScreen> {
         valueListenable: bentoTheme,
         builder: (context, bento, scaffold) => Stack(children: [
           Positioned.fill(
-              child: bento
+              child: bento && !Library.flag('Negro puro', false)
                   ? const MeshBackground()
                   : const ColoredBox(color: Colors.black)),
           scaffold!,
@@ -746,19 +757,43 @@ class _NowPlayingState extends State<NowPlaying> {
         child: Slider(value: v, onChanged: (x) => setState(() => f(x))),
       );
 
+  Color? _tint;
+  String _tintUrl = '';
+
+  Future<void> _loadTint() async {
+    if (!Library.flag('Colores según la portada', false) || _queue.isEmpty) {
+      return;
+    }
+    final url = _queue[_track.value].thumbnailUrl;
+    if (url.isEmpty || url == _tintUrl) return;
+    _tintUrl = url;
+    try {
+      final scheme = await ColorScheme.fromImageProvider(
+          provider: NetworkImage(url), brightness: Brightness.dark);
+      if (mounted && url == _tintUrl) {
+        setState(() => _tint = scheme.primaryContainer);
+      }
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
+    _loadTint();
     if (_queue.isNotEmpty && _lyricsFor != _queue[_track.value].id) {
       _loadLyrics(_queue[_track.value]);
     }
     return Container(
       height: MediaQuery.sizeOf(context).height,
       padding: const EdgeInsets.fromLTRB(20, 40, 20, 24),
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [Color(0xFF122B3D), Color(0xFF39535E), Color(0xFF0C161D)],
+          colors: [
+            _tint ?? const Color(0xFF122B3D),
+            Color.lerp(_tint ?? const Color(0xFF39535E), Colors.black, 0.35)!,
+            const Color(0xFF0C161D),
+          ],
         ),
       ),
       child: Material(
@@ -778,7 +813,20 @@ class _NowPlayingState extends State<NowPlaying> {
                   : _queue.isNotEmpty &&
                           _queue[_track.value].thumbnailUrl.isNotEmpty
                       ? Center(
-                          child: Image.network(_queue[_track.value].thumbnailUrl))
+                          child: AnimatedScale(
+                            scale: !_playing &&
+                                    Library.flag('Portada animada', false)
+                                ? 0.85
+                                : 1,
+                            duration: const Duration(milliseconds: 350),
+                            child: AspectRatio(
+                              aspectRatio:
+                                  Library.flag('Portada alta', false) ? 3 / 4 : 1,
+                              child: Image.network(
+                                  _queue[_track.value].thumbnailUrl,
+                                  fit: BoxFit.cover),
+                            ),
+                          ))
                       : const Center(
                       child: AspectRatio(
                         aspectRatio: 3 / 4, // Portada alta
@@ -791,7 +839,8 @@ class _NowPlayingState extends State<NowPlaying> {
             ),
             ),
           ),
-          if (Library.flag('Visualizador', true))
+          if (Library.flag('Visualizador', true) &&
+                !Library.flag('Reducir animaciones', false))
             AudioVisualizer(playing: _playing),
           ListTile(
             contentPadding: EdgeInsets.zero,
@@ -823,6 +872,7 @@ class _NowPlayingState extends State<NowPlaying> {
           ]),
           _slider(_volume, (v) {
             _volume = v;
+            _volumeLevel = v;
             AudiusService.instance.player.setVolume(v);
           }),
           Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
@@ -875,76 +925,33 @@ const _settings = <String, List<List<(IconData, String, String, Object)>>>{
       (Icons.graphic_eq, 'Visualizador', 'Animación al reproducir', true),
     ],
     [
-      (Icons.computer, 'Conectar con el PC', '', ''),
       (Icons.source_outlined, 'Fuentes', '', ''),
-      (Icons.download_outlined, 'Descargas', '', ''),
-      (Icons.lock_outline, 'Pantalla de bloqueo', '', ''),
       (Icons.play_circle_outline, 'Reproducción', '', ''),
       (Icons.brush_outlined, 'Apariencia', '', ''),
-      (Icons.storage, 'Almacenamiento', '', ''),
       (Icons.shield_outlined, 'Privacidad', '', ''),
     ],
-    [(Icons.delete_outline, 'Borrar historial', 'Recientes y sesión', '')],
   ],
-  'Conectar con el PC': [
-    [
-      (Icons.wifi, 'Visible para tu PC', 'Próximamente', false),
-      (Icons.smartphone, 'Nombre del equipo', 'Próximamente', ''),
-    ],
-  ],
-  'Fuentes': [
-    [
-      (Icons.graphic_eq, 'Audius', 'Próximamente', ''),
-      (Icons.add, 'Añadir un complemento', 'Próximamente', ''),
-    ],
-  ],
-  'Descargas': [
-    [
-      (Icons.download_outlined, 'Calidad de descarga', 'Próximamente', ''),
-      (Icons.wifi, 'Descargar solo con Wi-Fi', 'Próximamente', true),
-      (Icons.ios_share, 'Exportar descargas', 'Próximamente', false),
-      (Icons.sync, 'Mantener playlists actualizadas', 'Próximamente', false),
-      (Icons.favorite_border, 'Descargar lo que te gusta', 'Próximamente', false),
-    ],
-  ],
-  'Pantalla de bloqueo': [
-    [
-      (Icons.lock_outline, 'Reproductor en pantalla de bloqueo', 'Próximamente', true),
-      (Icons.pause_circle_outline, 'Mostrar en pausa', 'Próximamente', false),
-      (Icons.animation, 'Portada animada', 'Próximamente', false),
-      (Icons.aspect_ratio, 'Portada alta', 'Próximamente', false),
-      (Icons.light_mode_outlined, 'Mantener pantalla encendida', 'Próximamente', false),
-    ],
-  ],
-  'Reproducción': [
-    [
-      (Icons.compare_arrows, 'Fundido entre canciones', 'Próximamente', false),
-      (Icons.all_inclusive, 'Sin pausas', 'Próximamente', false),
-      (Icons.equalizer, 'Normalizar volumen', 'Próximamente', false),
-      (Icons.fast_forward, 'Omitir silencios', 'Próximamente', false),
-      (Icons.headphones, 'Pausar al desconectar audífonos', 'Próximamente', true),
-    ],
-  ],
-  'Apariencia': [
-    [
-      (Icons.palette_outlined, 'Colores según la portada', 'Próximamente', false),
-      (Icons.contrast, 'Negro puro', 'Próximamente', false),
-      (Icons.blur_off, 'Reducir transparencia', 'Próximamente', false),
-      (Icons.motion_photos_off_outlined, 'Reducir animaciones', 'Próximamente', false),
-    ],
-  ],
-  'Almacenamiento': [
-    [
-      (Icons.folder_outlined, 'Guardar en caché', 'Próximamente', false),
-      (Icons.sd_storage_outlined, 'Limpiar caché automáticamente', 'Próximamente', false),
-    ],
-  ],
-  'Privacidad': [
-    [
-      (Icons.history_toggle_off, 'Pausar historial de escucha', 'No guarda recientes', false),
-      (Icons.manage_search, 'Pausar historial de búsqueda', 'Próximamente', false),
-    ],
-  ],
+  'Fuentes': [[
+    (Icons.graphic_eq, 'Audius', 'Fuente de música en uso', 'Activo'),
+  ]],
+  'Reproducción': [[
+    (Icons.compare_arrows, 'Fundido entre canciones', 'Sube y baja el volumen', false),
+    (Icons.fast_forward, 'Omitir silencios', 'Salta partes mudas', false),
+    (Icons.headphones, 'Pausa al desconectar audífonos', 'Siempre activa', ''),
+  ]],
+  'Apariencia': [[
+    (Icons.palette_outlined, 'Colores según la portada', 'En el reproductor', false),
+    (Icons.aspect_ratio, 'Portada alta', 'Formato 3:4', false),
+    (Icons.animation, 'Portada animada', 'Se encoge al pausar', false),
+    (Icons.contrast, 'Negro puro', 'Apaga el fondo de colores', false),
+    (Icons.blur_off, 'Reducir transparencia', 'Barras opacas', false),
+    (Icons.motion_photos_off_outlined, 'Reducir animaciones', 'Sin gota ni visualizador', false),
+  ]],
+  'Privacidad': [[
+    (Icons.history_toggle_off, 'Pausar historial de escucha', 'No guarda recientes', false),
+    (Icons.manage_search, 'Pausar historial de búsqueda', 'No guarda búsquedas', false),
+    (Icons.delete_outline, 'Borrar historial', 'Escucha y búsquedas', ''),
+  ]],
 };
 
 class SettingsPage extends StatefulWidget {
@@ -1022,7 +1029,7 @@ class _SettingsPageState extends State<SettingsPage> {
         final clear = title == 'Borrar historial';
         if (clear) Library.clearHistory();
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(clear ? 'Historial borrado' : 'Próximamente')));
+            content: Text(clear ? 'Historial borrado' : 'Siempre activo')));
       },
     );
   }
@@ -1039,6 +1046,18 @@ var _shuffle = false;
 var _resumeAt = Duration.zero;
 final _played = <int>{};
 var _repeat = false;
+var _volumeLevel = 1.0;
+
+/// Sube el volumen al empezar y lo baja en los últimos 3 segundos.
+void _fade(Duration position) {
+  if (!Library.flag('Fundido entre canciones', false)) return;
+  final player = AudiusService.instance.player;
+  final total = player.duration;
+  if (total == null) return;
+  final edge = min(position.inMilliseconds,
+      total.inMilliseconds - position.inMilliseconds);
+  player.setVolume((edge / 3000).clamp(0.05, 1.0) * _volumeLevel);
+}
 Timer? _sleep;
 
 void _skip(int step) {
@@ -1245,7 +1264,10 @@ class _SearchPageState extends State<SearchPage> {
       children: [
         TextField(
           textInputAction: TextInputAction.search,
-          onSubmitted: _search,
+          onSubmitted: (text) {
+            Library.addSearch(text);
+            _search(text);
+          },
           onChanged: _suggest,
           decoration: const InputDecoration(
             hintText: 'Buscar canciones',
@@ -1254,6 +1276,11 @@ class _SearchPageState extends State<SearchPage> {
         ),
         if (_message.isNotEmpty)
           Padding(padding: const EdgeInsets.all(24), child: Text(_message)),
+        if (_songs.isEmpty && _profile == null)
+          Wrap(spacing: 8, children: [
+            for (final text in Library.searches)
+              ActionChip(label: Text(text), onPressed: () => _search(text)),
+          ]),
         if (_profile case (final id, final name, final photo)) ...[
           const SizedBox(height: 16),
           InkWell(
@@ -1350,6 +1377,9 @@ class Library {
       _prefs.getBool(key) ?? fallback == true;
 
   static void setFlag(String key, bool value) {
+    final player = AudiusService.instance.player;
+    if (key == 'Omitir silencios') player.setSkipSilenceEnabled(value);
+    if (key == 'Fundido entre canciones' && !value) player.setVolume(_volumeLevel);
     _prefs.setBool(key, value);
     if (key == 'Tema Bento') bentoTheme.value = value;
     if (key == 'Solo artistas verificados') AudiusService.verifiedOnly = value;
@@ -1374,7 +1404,17 @@ class Library {
     );
   }
 
+  static List<String> get searches => _prefs.getStringList('searches') ?? [];
+
+  static void addSearch(String text) {
+    final value = text.trim();
+    if (value.isEmpty || flag('Pausar historial de búsqueda', false)) return;
+    _prefs.setStringList('searches',
+        [value, ...searches.where((s) => s != value)].take(10).toList());
+  }
+
   static void clearHistory() {
+    _prefs.remove('searches');
     recent.clear();
     _prefs.remove('recent');
     _prefs.remove('session');
